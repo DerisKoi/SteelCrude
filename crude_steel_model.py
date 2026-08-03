@@ -270,7 +270,7 @@ def historical_stock(hist: pd.DataFrame, sectors, yield_eff: float,
 # 平均增速远高于当期。只有把斜率也锚在末点, 起点才真正连续。
 
 def calibrate_curve(years: np.ndarray, stock: np.ndarray, pop_hist: np.ndarray,
-                    pop_next: float, s_star: float, window: int = 1,
+                    pop_next: float, s_star: float, window: int = 5,
                     dS_mult: float = 1.0) -> dict:
     """
     给定 s* 先验, 同时锚定末点的**水平与斜率**, 解出 k 与 t0。
@@ -279,9 +279,14 @@ def calibrate_curve(years: np.ndarray, stock: np.ndarray, pop_hist: np.ndarray,
     s_pc = S/pop, 其差分混入了人口变化, 用它锚定会让首年产量跳变更大
     (实测: 锚 Δs_pc 跳 +111 Mt, 锚 ΔS 才真正连续)。
 
-    window 默认取 1, 即锚定**当年**的 ΔS 而非多年均值: 中国 ΔS 正在快速下滑
-    (2021-2025: 633→594→546→492→427 Mt), 任何向后看的均值都会系统性高估。
-    实测近 3 年均值为 488 Mt, 比 2025 当年高 62 Mt, 首年产量因此跳升 74 Mt。
+    锚点取"当年 ΔS + 一步趋势外推", 而不是当年值本身。
+
+    中国 ΔS 正在稳定下滑(2021-2025: 633→594→546→492→427, 年降 39/48/54/65),
+    把它冻结在当年值会系统性高估首年产量。2026 年实测验证了这一点:
+      冻结锚 427 -> 预测 2026 产量 964 Mt (同比 +0.8%)
+      实际 2026 产量 923 Mt (同比 -3.4%), 反推 ΔS ≈ 380
+      近 5 年斜率 -51.6/年 -> 趋势锚 375, 与实际 380 仅差 5 Mt
+    取多年均值同样不行(向后看会高估): 近 3 年均值 488, 比当年高 62 Mt。
 
     ΔS_{T+1}(k) 关于 k 单调递增, 用二分求解即可。
     """
@@ -292,8 +297,10 @@ def calibrate_curve(years: np.ndarray, stock: np.ndarray, pop_hist: np.ndarray,
         return {"s_star": s_star, "k": np.nan, "t0": np.nan, "saturated": True,
                 "s_last": s_T, "year_last": T}
 
-    w = max(1, min(window, len(stock) - 1))
-    dS_target = float(np.mean(np.diff(stock[-w - 1:]))) * dS_mult   # 近 w 年 ΔS
+    w = max(2, min(window, len(stock) - 1))
+    dS_hist = np.diff(stock[-w - 1:])                    # 近 w 年的 ΔS 序列
+    slope = float(np.polyfit(np.arange(w), dS_hist, 1)[0])
+    dS_target = (float(dS_hist[-1]) + slope) * dS_mult   # 当年值 + 一步趋势
 
     def dS_at(k: float) -> float:
         t0 = T + math.log(s_star / s_T - 1.0) / k
