@@ -270,7 +270,8 @@ def historical_stock(hist: pd.DataFrame, sectors, yield_eff: float,
 # 平均增速远高于当期。只有把斜率也锚在末点, 起点才真正连续。
 
 def calibrate_curve(years: np.ndarray, stock: np.ndarray, pop_hist: np.ndarray,
-                    pop_next: float, s_star: float, window: int = 1) -> dict:
+                    pop_next: float, s_star: float, window: int = 1,
+                    dS_mult: float = 1.0) -> dict:
     """
     给定 s* 先验, 同时锚定末点的**水平与斜率**, 解出 k 与 t0。
 
@@ -292,7 +293,7 @@ def calibrate_curve(years: np.ndarray, stock: np.ndarray, pop_hist: np.ndarray,
                 "s_last": s_T, "year_last": T}
 
     w = max(1, min(window, len(stock) - 1))
-    dS_target = float(np.mean(np.diff(stock[-w - 1:])))   # 近 w 年平均 ΔS
+    dS_target = float(np.mean(np.diff(stock[-w - 1:]))) * dS_mult   # 近 w 年 ΔS
 
     def dS_at(k: float) -> float:
         t0 = T + math.log(s_star / s_T - 1.0) / k
@@ -339,8 +340,16 @@ def simulate_once(hist: pd.DataFrame, sc: Scenario, rng: np.random.Generator,
     hist_end = int(hist.index.max()) if hist_end is None else hist_end
     # --- 参数抽样 ---
     s_star = float(np.clip(rng.normal(sc.s_star_mean, sc.s_star_sd), 8.0, 20.0))
-    k_jitter = float(rng.normal(1.0, 0.15))
-    life_mult = float(np.exp(rng.normal(0.0, 0.12)))
+    # 对**锚点 ΔS 的估计误差**抽样, 而不是直接抖动 k。
+    # k 是由锚点解出来的, 直接抖 k 等于篡改首年斜率, 会让第一年的预测区间
+    # 就张到 ±15% —— 而一年期的真实不确定性远小于此。改为对 ΔS 锚点加 5%
+    # 的估计噪声后, 扇形从窄到宽自然张开, 长期宽度则由 s*/寿命/净出口决定。
+    dS_jitter = float(rng.normal(1.0, 0.05))
+    # 寿命抖动收紧到 ±6%: 废钢平衡校验(validate_scrap_balance.py)显示当前
+    # 寿命假设下 2025 年废钢供需比为 1.07, 再宽的寿命区间会把这个平衡破坏掉,
+    # 因此 ±12% 是与观测不相容的。寿命通过 s_T 与 ΔS 锚点双重杠杆放大到 k 上,
+    # 收紧它能显著改善近端区间的可信度。
+    life_mult = float(np.exp(rng.normal(0.0, 0.06)))
     yield_eff = float(np.clip(rng.normal(sc.yield_mean, sc.yield_sd), 0.85, 0.98))
     pop_mult = 1.0 + float(rng.normal(0.0, 0.02))       # 人口方案不确定性
 
@@ -409,17 +418,16 @@ def simulate_once(hist: pd.DataFrame, sc: Scenario, rng: np.random.Generator,
 
     # --- 标定饱和曲线: s* 来自先验, k/t0 由历史恒等式定死 ---
     cal = calibrate_curve(years[:n_hist], stock[:n_hist], pop[:n_hist],
-                          float(pop[n_hist]), s_star)
-    if not cal["saturated"]:
-        cal["k"] = float(np.clip(cal["k"] * k_jitter, 0.005, 0.40))
-        # k 变了要重新锚定 t0, 否则水平会跳变
-        cal["t0"] = cal["year_last"] + math.log(
-            cal["s_star"] / cal["s_last"] - 1.0) / cal["k"]
+                          float(pop[n_hist]), s_star, dS_mult=dS_jitter)
 
+    # 注: 曾尝试把近端 ΔS 用观测趋势与 logistic 加权过渡(缓解"模型 ΔS 年降 16
+    # 而实测 55"的张力), 但混合权重本身会在 2028-2030 造出一个虚假反弹, 并把
+    # 达峰年推到 2029 —— 那个反弹不是机制而是插值假象, 故放弃。该张力改为在
+    # REVIEW/README 中如实说明, 不用数值手段掩盖。
     # --- 阶段二: 前推, 存量目标驱动 ---
     for t in range(n_hist, len(years)):
         _step_flows(t)
-        target = stock_target(float(years[t]), cal) * pop[t]   # 吨/人 × 百万人 = Mt
+        target = stock_target(float(years[t]), cal) * pop[t]   # 吨/人 × 百万人
         add = max(target - prev + discards[t], 0.0)
         p = add / yield_eff + netexp[t]
         p = min(max(p, 0.0), ceiling[t])
