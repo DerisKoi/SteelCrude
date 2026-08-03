@@ -259,31 +259,63 @@ def historical_stock(hist: pd.DataFrame, sectors, yield_eff: float,
 # 会被放大成巨大的流量误差 (早期版本回测 APE 达 75%, 差于随机游走基准)。
 #
 # 因此改为: s* 由**先验**给定 (跨国证据), 再用两个恒等式把 k 和 t0 定死:
-#   1) 增长率识别 k :  logistic 满足 ds/dt = k·s·(1 - s/s*)
-#                      -> k = mean( (ds/dt) / (s(1 - s/s*)) )  取近 n 年
-#   2) 锚定末点定 t0 :  令 s(T) = s_obs(T)
-#                      -> t0 = T + ln(s*/s_obs(T) - 1) / k
-# 这样预测起点与历史严格连续, 不会出现水平跳变。
+#   1) 斜率锚定 k :  logistic 满足 ds/dt = k·s·(1 - s/s*)
+#                    在末点 T 处令其等于近 window 年的实际平均增量:
+#                    k = ds_obs / (s_T·(1 - s_T/s*))
+#   2) 水平锚定 t0:  令 s(T) = s_obs(T)
+#                    -> t0 = T + ln(s*/s_obs(T) - 1) / k
+#
+# 两个锚点缺一不可。早期版本只锚水平、k 取近 10 年各年增量的平均, 结果预测
+# 首年产量比末年实际**跳升 75 Mt** —— 因为 2025 年产量实际在下滑, 而 10 年
+# 平均增速远高于当期。只有把斜率也锚在末点, 起点才真正连续。
 
-def calibrate_curve(years: np.ndarray, s_pc: np.ndarray, s_star: float,
-                    window: int = 10) -> dict:
-    """给定 s* 先验, 由近 window 年的存量增长标定 k, 并锚定末点求 t0。"""
+def calibrate_curve(years: np.ndarray, stock: np.ndarray, pop_hist: np.ndarray,
+                    pop_next: float, s_star: float, window: int = 1) -> dict:
+    """
+    给定 s* 先验, 同时锚定末点的**水平与斜率**, 解出 k 与 t0。
+
+    斜率锚定的对象必须是总在用存量增量 ΔS, 不能是人均存量增量 Δs_pc ——
+    s_pc = S/pop, 其差分混入了人口变化, 用它锚定会让首年产量跳变更大
+    (实测: 锚 Δs_pc 跳 +111 Mt, 锚 ΔS 才真正连续)。
+
+    window 默认取 1, 即锚定**当年**的 ΔS 而非多年均值: 中国 ΔS 正在快速下滑
+    (2021-2025: 633→594→546→492→427 Mt), 任何向后看的均值都会系统性高估。
+    实测近 3 年均值为 488 Mt, 比 2025 当年高 62 Mt, 首年产量因此跳升 74 Mt。
+
+    ΔS_{T+1}(k) 关于 k 单调递增, 用二分求解即可。
+    """
     T = float(years[-1])
-    s_T = float(s_pc[-1])
+    S_T = float(stock[-1])
+    s_T = S_T / float(pop_hist[-1])
     if s_star <= s_T * 1.001:
-        # 先验饱和水平低于当前实际存量 -> 已越过饱和, 走衰减分支
-        return {"s_star": s_star, "k": np.nan, "t0": np.nan, "saturated": True}
+        return {"s_star": s_star, "k": np.nan, "t0": np.nan, "saturated": True,
+                "s_last": s_T, "year_last": T}
 
-    w = min(window, len(s_pc) - 1)
-    ds = np.diff(s_pc[-w - 1:])
-    s_mid = (s_pc[-w - 1:-1] + s_pc[-w:]) / 2.0
-    denom = s_mid * (1.0 - s_mid / s_star)
-    ok = denom > 1e-6
-    k = float(np.mean(ds[ok] / denom[ok])) if ok.any() else 0.05
-    k = float(np.clip(k, 0.005, 0.40))
+    w = max(1, min(window, len(stock) - 1))
+    dS_target = float(np.mean(np.diff(stock[-w - 1:])))   # 近 w 年平均 ΔS
+
+    def dS_at(k: float) -> float:
+        t0 = T + math.log(s_star / s_T - 1.0) / k
+        s_next = s_star / (1.0 + math.exp(-k * (T + 1.0 - t0)))
+        return s_next * pop_next - S_T
+
+    lo, hi = 0.005, 0.40
+    if dS_target <= dS_at(lo):
+        k = lo
+    elif dS_target >= dS_at(hi):
+        k = hi
+    else:
+        for _ in range(60):
+            mid = (lo + hi) / 2.0
+            if dS_at(mid) < dS_target:
+                lo = mid
+            else:
+                hi = mid
+        k = (lo + hi) / 2.0
+
     t0 = T + math.log(s_star / s_T - 1.0) / k
     return {"s_star": s_star, "k": k, "t0": t0, "saturated": False,
-            "s_last": s_T, "year_last": T}
+            "s_last": s_T, "year_last": T, "dS_target": dS_target}
 
 
 def stock_target(year: float, cal: dict) -> float:
@@ -376,10 +408,11 @@ def simulate_once(hist: pd.DataFrame, sc: Scenario, rng: np.random.Generator,
         prev = stock[t]
 
     # --- 标定饱和曲线: s* 来自先验, k/t0 由历史恒等式定死 ---
-    cal = calibrate_curve(years[:n_hist], stock[:n_hist] / pop[:n_hist], s_star)
+    cal = calibrate_curve(years[:n_hist], stock[:n_hist], pop[:n_hist],
+                          float(pop[n_hist]), s_star)
     if not cal["saturated"]:
         cal["k"] = float(np.clip(cal["k"] * k_jitter, 0.005, 0.40))
-        # k 变了要重新锚定 t0, 否则起点会跳变
+        # k 变了要重新锚定 t0, 否则水平会跳变
         cal["t0"] = cal["year_last"] + math.log(
             cal["s_star"] / cal["s_last"] - 1.0) / cal["k"]
 

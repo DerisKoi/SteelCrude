@@ -107,12 +107,20 @@ def load_country(code: str) -> pd.DataFrame:
     y1 = max(cfg["prod"])
 
     def _one(suffix: str, sparse: dict) -> pd.Series:
+        """真实 CSV 覆盖的年份用真值, 更早的年份用占位锚点拼接。
+
+        提供的四国数据只自 2006 年起, 而日/美/德实际达峰在 1973-74 年 ——
+        达峰前的整段历史都落在占位区间内, 因此检验 B 对这三国**不构成有效
+        验证**, 只有韩国(2021 达峰)勉强可用。见 main() 的适用性标注。
+        """
+        base = _series(sparse, y0, y1)
         p = os.path.join(HERE, "data", f"{code}_{suffix}.csv")
         if os.path.exists(p):
             d = pd.read_csv(p)
-            s = pd.Series(d["value"].values, index=d["year"].astype(int).values)
-            return s.reindex(range(y0, y1 + 1)).interpolate()
-        return _series(sparse, y0, y1)
+            real = pd.Series(d["value"].values, index=d["year"].astype(int).values)
+            real = real[(real.index >= y0) & (real.index <= y1)]
+            base.loc[real.index] = real.values
+        return base
 
     df = pd.DataFrame({
         "production": _one("production_mt", cfg["prod"]),
@@ -192,7 +200,8 @@ def hindcast(code: str, cut: int, s_star: float, end: int | None = None) -> pd.D
         prod[t] = df["production"].iloc[t]
         prev = stock[t]
 
-    cal = calibrate_curve(years[:n_hist], stock[:n_hist] / pop[:n_hist], s_star)
+    cal = calibrate_curve(years[:n_hist], stock[:n_hist], pop[:n_hist],
+                          float(pop[n_hist]), s_star)
     for t in range(n_hist, len(years)):
         lo = max(0, t - len(kernel) + 1)
         discards[t] = float(np.dot(additions[lo:t + 1], kernel[t - np.arange(lo, t + 1)]))
@@ -239,6 +248,9 @@ def main():
             cut = int(df.index.min()) + 15
         hc = hindcast(code, cut, s_star_emp)
         post = hc[hc.year > cut].dropna()
+        if post.empty:
+            print(f"  跳过 {cfg['name']}: 截断年 {cut} 之后无可比数据")
+            continue
         ape = (post.pred - post.actual).abs() / post.actual * 100
         pk_pred = int(post.loc[post.pred.idxmax(), "year"])
         rows.append({
@@ -249,6 +261,9 @@ def main():
         })
     res = pd.DataFrame(rows)
     print(res.to_string(index=False))
+    print("\n[适用性] 提供的四国数据仅自 2006 年起, 日/美/德达峰在 1973-74 年,"
+          "\n         其达峰前历史全部落在占位锚点上 —— 这三国的结果**不能**"
+          "\n         作为验证证据。需要 worldsteel 年鉴的 1950 年起完整序列。")
 
     sat.to_csv(os.path.join(OUT, "crosscountry_saturation.csv"),
                index=False, encoding="utf-8-sig")
